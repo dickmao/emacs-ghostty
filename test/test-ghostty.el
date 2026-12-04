@@ -204,5 +204,16 @@ so x3 cannot be a multiple of window-width, else it'll elide the final newline."
     (should (equal "\t" (ghostty-vt--encode-key term "i" nil nil t)))
     (should (equal "m" (ghostty-vt--encode-key term "m" nil nil nil)))))
 
+(ert-deftest partial-redraw-after-wrap ()
+  "Clean rows are skipped by row, not by display line."
+  (with-temp-buffer
+    (let ((term (ghostty-vt--new 6 80 100))
+          (inhibit-read-only t))
+      (cl-flet ((feed (s) (ghostty-vt--write term s) (ghostty-vt--render term)))
+        (feed (concat (make-string 70 ?a) (make-string 10 ?\s) "bb\r\nrow2\r\nrow3\r\nrow4"))
+        (feed "\e[5;1H\e[2KNEW4"))
+      (should-not (string-search "row4" (buffer-string)))
+      (should (string-search "row3\nNEW4" (buffer-string))))))
+
 (provide 'test-ghostty)
 ;;; test-ghostty.el ends here

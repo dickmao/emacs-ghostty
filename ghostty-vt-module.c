@@ -126,7 +126,7 @@ static void ctx_flush(emacs_env *env, RowCtx *ctx) {
   ctx->buf_n = 0;
 }
 
-static void render_row(emacs_env *env, GhosttyRenderStateRowCells cells) {
+static void render_row(emacs_env *env, GhosttyRenderStateRowCells cells, bool wrap) {
   RowCtx ctx = {0};
   while (ghostty_render_state_row_cells_next(cells)) {
     GhosttyCell raw_cell = 0;
@@ -180,16 +180,39 @@ static void render_row(emacs_env *env, GhosttyRenderStateRowCells cells) {
       ctx.buf_n = cell_n;
     }
   }
+  if (wrap && ctx.padding) {
+    if (ctx.style_id) { ctx_flush(env, &ctx); ctx.style_id = 0; }
+    flush_padding(ctx.buf, &ctx.buf_n, sizeof ctx.buf, ctx.padding);
+  }
   ctx_flush(env, &ctx);
 }
 
-static void insert_newline_unless_wrap(emacs_env *env, GhosttyRow row) {
+static bool row_wraps(GhosttyRenderStateRowIterator iter) {
+  GhosttyRow raw_row;
   bool wrap = false;
-  ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP, &wrap);
+  ghostty_render_state_row_get(iter, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &raw_row);
+  ghostty_row_get(raw_row, GHOSTTY_ROW_DATA_WRAP, &wrap);
+  return wrap;
+}
+
+/* Renders the iterator's current row, newline-terminated unless it wraps. */
+static void insert_row(emacs_env *env, GhosttyTerm *t) {
+  bool wrap = row_wraps(t->iter);
+  ghostty_render_state_row_get(t->iter, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &t->cells);
+  render_row(env, t->cells, wrap);
   if (!wrap) {
     emacs_value nl = env->make_string(env, "\n", 1);
     env->funcall(env, Finsert, 1, &nl);
   }
+}
+
+static intmax_t int_of(emacs_env *env, emacs_value v) { return env->extract_integer(env, v); }
+
+/* End of the viewport row starting at BEG, per its ghostty-vt-row tag. */
+static emacs_value row_end(emacs_env *env, emacs_value beg) {
+  emacs_value pmax = env->funcall(env, Fpoint_max, 0, NULL);
+  return env->funcall(env, Fnext_single_property_change, 4,
+		      (emacs_value[]){beg, Qghostty_vt_row, Qnil, pmax});
 }
 
 /* ghostty-vt--new(rows cols scrollback) -> user-ptr */
@@ -289,54 +312,36 @@ static emacs_value Fghostty_vt__render(emacs_env *env, ptrdiff_t nargs,
   emacs_value overlay = env->funcall(env, Fsymbol_value, 1, (emacs_value[]){Qghostty_vt__cursor_overlay});
   emacs_value cs = Qnil;
   env->funcall(env, Fdelete_overlay, 1, &overlay);
-  intmax_t window_width = env->extract_integer(env, env->funcall(env, Fwindow_width, 0, NULL));
   for (int y = 0; ghostty_render_state_row_iterator_next(t->iter); ++y) {
     bool row_dirty = dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL;
     if (!row_dirty)
       ghostty_render_state_row_get(t->iter, GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY, &row_dirty);
     emacs_value beg = env->funcall(env, Fpoint, 0, NULL);
-    if (!row_dirty) {
-      env->funcall(env, Fvertical_motion, 1, (emacs_value[]){env->make_integer(env, 1)});
+    emacs_value end = row_end(env, beg);
+    if (!row_dirty && int_of(env, end) > int_of(env, beg)) {
+      env->funcall(env, Fgoto_char, 1, &end);
     } else {
-      intmax_t logical = env->extract_integer(env, env->funcall(env, Fline_end_position, 0, NULL));
-      intmax_t physical = env->extract_integer(env, beg) + window_width;
-      emacs_value end;
-      if (logical <= physical) {
-	/* +1 for newline */
-	end = env->make_integer(env, logical + 1);
-      } else {
-	end = env->make_integer(env, physical);;
-      }
-      emacs_value pmax = env->funcall(env, Fpoint_max, 0, NULL);
-      if (env->extract_integer(env, end) <= env->extract_integer(env, pmax))
-	env->funcall(env, Fdelete_region, 2, (emacs_value[]){beg, end});
-      ghostty_render_state_row_get(t->iter, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &t->cells);
-      render_row(env, t->cells);
-
-      GhosttyRow raw_row;
-      ghostty_render_state_row_get(t->iter, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &raw_row);
-      insert_newline_unless_wrap(env, raw_row);
+      env->funcall(env, Fdelete_region, 2, (emacs_value[]){beg, end});
+      insert_row(env, t);
     }
 
     if (y == cy) {
       emacs_value restore = env->funcall(env, Fpoint, 0, NULL);
-      env->funcall(env, Fgoto_char, 1, &beg);
-      emacs_value end = env->funcall(env, Fline_end_position, 0, NULL);
-      intmax_t len = env->extract_integer(env, end) - env->extract_integer(env, beg);
+      intmax_t len = int_of(env, restore) - int_of(env, beg);
+      if (len && !row_wraps(t->iter)) len--; /* newline */
       if (len <= (intmax_t)cx) {
-	env->funcall(env, Fgoto_char, 1, &end);
+	env->funcall(env, Fgoto_char, 1, (emacs_value[]){env->make_integer(env, int_of(env, beg) + len)});
 	intmax_t needed = (intmax_t)cx + 1 - len;
 	if (needed > 512) needed = 512;
 	char spaces[512];
 	memset(spaces, ' ', (size_t)needed);
 	emacs_value sp = env->make_string(env, spaces, (ptrdiff_t)needed);
-	restore = env->make_integer(env, env->extract_integer(env, restore) + needed);
+	restore = env->make_integer(env, int_of(env, restore) + needed);
 	env->funcall(env, Finsert, 1, &sp);
+	len += needed;
       }
-      env->funcall(env, Fgoto_char, 1, &beg);
-      env->funcall(env, Fforward_char, 1, (emacs_value[]){env->make_integer(env, cx)});
-      cs = env->funcall(env, Fpoint, 0, NULL);
-      emacs_value ce = env->make_integer(env, env->extract_integer(env, cs) + 1);
+      cs = env->make_integer(env, int_of(env, beg) + (cx < len ? cx : len));
+      emacs_value ce = env->make_integer(env, int_of(env, cs) + 1);
       GhosttyColorRgb color;
       bool has_cursor_color = false;
       ghostty_render_state_get(t->rs, GHOSTTY_RENDER_STATE_DATA_COLOR_CURSOR_HAS_VALUE, &has_cursor_color);
@@ -352,6 +357,10 @@ static emacs_value Fghostty_vt__render(emacs_env *env, ptrdiff_t nargs,
       env->funcall(env, Foverlay_put, 3, (emacs_value[]){overlay, Qface, face});
       env->funcall(env, Fgoto_char, 1, &restore);
     }
+    /* Tag rows so the next render finds them without trusting display geometry. */
+    env->funcall(env, Fput_text_property, 4,
+		 (emacs_value[]){beg, env->funcall(env, Fpoint, 0, NULL),
+				 Qghostty_vt_row, env->make_integer(env, y)});
   }
   /* delete rest */
   emacs_value beg = env->funcall(env, Fpoint, 0, NULL);
@@ -394,11 +403,7 @@ static emacs_value Fghostty_vt__prepend_history(emacs_env *env, ptrdiff_t nargs,
     ghostty_render_state_update(t->rs, t->terminal);
     ghostty_render_state_get(t->rs, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &t->iter);
     for (size_t y = top; y < sb_rows && ghostty_render_state_row_iterator_next(t->iter); y++) {
-      ghostty_render_state_row_get(t->iter, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &t->cells);
-      render_row(env, t->cells);
-      GhosttyRow raw_row;
-      ghostty_render_state_row_get(t->iter, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &raw_row);
-      insert_newline_unless_wrap(env, raw_row);
+      insert_row(env, t);
     }
   }
   emacs_value ret = env->funcall(env, Fpoint, 0, NULL);
