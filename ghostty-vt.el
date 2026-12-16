@@ -122,7 +122,16 @@
 (defun ghostty-vt--self-insert ()
   (interactive)
   (when ghostty-vt--term
-    (ghostty-vt--send-event last-command-event)))
+    (let* ((keys (this-command-keys-vector))
+           (n (length keys))
+           (ev last-command-event))
+      ;; Under -nw, M-f arrives as ESC f; restore meta
+      (ghostty-vt--send-event
+       (if (and (> n 1) (eq (aref keys (- n 2)) meta-prefix-char)
+                (not (memq 'meta (event-modifiers ev))))
+           (event-convert-list (append (event-modifiers ev)
+                                       (list 'meta (event-basic-type ev))))
+         ev)))))
 
 (defun ghostty-vt--alias-set-mark ()
   (interactive)
